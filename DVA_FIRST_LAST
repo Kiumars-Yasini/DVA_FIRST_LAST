@@ -1,0 +1,182 @@
+clc; clear; close all;
+
+%% From here, we can change the parameters:
+% Data
+dataFile        = "_________.mat";  % .mat file name
+cellIndex       = 174;                        % Cell index to analyze
+
+% Axis & Plot Settings
+xAxisLimits     = [-0.1, 3.3];                % SoC (normalized capacity) range
+yAxisLimits     = [0, 3];                     % Y-axis (dV/dQ) range
+plotTitleBase   = 'DVA – NCA||GrSi';          % Plot title base
+figurePosition  = [100, 100, 800, 550];       % [x, y, width, height]
+
+% Color Settings
+colormapName    = 'jet';                      % Colormap name
+cycleMin        = 0;                          % Min cycle count (color range)
+cycleMax        = 1800;                       % Max cycle count
+numColorTicks   = 11;                         % Ticks on colorbar
+
+% Enhanced Smoothing Parameters
+smoothSettings.numSplinePoints = 1200;
+smoothSettings.initialSmoothWindow = 0.05;
+smoothSettings.splineTolerance = 1e-6;
+smoothSettings.finalSmoothWindow = 0.03;
+
+% Performance Settings
+plotEveryN      = 1;
+
+% Anomaly Detection Threshold
+max_dVdQ_threshold = 0.5;
+
+%% Graphics configuration
+set(0, 'DefaultFigureRenderer', 'painters');
+
+%% Data loading
+load(dataFile);
+equiv   = cell_struct.equivalent_cycle_count(:);
+Cycnum  = numel(equiv);
+
+%% Drawing the graph
+figure; hold on; box on; ax = gca;
+ax.FontSize = 16;
+xlabel('Capacity Ah', 'FontSize', 18);
+ylabel('dV/dQ in V/Ah', 'FontSize', 18);
+set(gcf, 'Position', figurePosition);
+colormap(colormapName);
+clim([cycleMin cycleMax]);
+
+% Colorbar
+cb = colorbar;
+tickVals = linspace(cycleMin, cycleMax, numColorTicks);
+cb.Ticks = tickVals;
+cb.TickLabels = round(tickVals);
+cb.Label.String = 'Equivalent cycle count';
+cb.Label.FontSize = 16;
+cb.FontSize = 14;
+
+%% DVA loop with enhanced smoothing and anomaly detection
+plotIndices = 1:plotEveryN:Cycnum;
+for l = plotIndices
+    % --- compute one cycle trace (same processing used later) ---
+    [xPlot, yPlot, is_outlier] = cycle_trace(cell_struct, l, ...
+        smoothSettings, max_dVdQ_threshold, xAxisLimits);
+
+    if isempty(xPlot) || is_outlier
+        continue;
+    end
+
+    % 7) Plotting with color coding
+    cmap = colormap(colormapName);
+    cv = (equiv(l) - cycleMin) / (cycleMax - cycleMin);
+    idx = max(1, min(size(cmap,1), round(cv * (size(cmap,1)-1)) + 1));
+    clr = cmap(idx, :);
+
+    plot(xPlot, yPlot, 'LineWidth', 2, 'Color', clr);
+
+    if mod(l, 50) == 1
+        drawnow;
+    end
+end
+
+%% Final formatting
+title([plotTitleBase num2str(cellIndex)], 'FontSize', 20);
+xlim(xAxisLimits);
+ylim(yAxisLimits);
+
+%% --------- NEW: plot first & last valid cycles separately ---------------
+% Find first valid cycle
+firstIdx = []; firstX = []; firstY = [];
+for l = 1:Cycnum
+    [xF, yF, badF] = cycle_trace(cell_struct, l, smoothSettings, ...
+                                 max_dVdQ_threshold, xAxisLimits);
+    if ~isempty(xF) && ~badF
+        firstIdx = l; firstX = xF; firstY = yF; break;
+    end
+end
+
+% Find last valid cycle
+lastIdx = []; lastX = []; lastY = [];
+for l = Cycnum:-1:1
+    [xL, yL, badL] = cycle_trace(cell_struct, l, smoothSettings, ...
+                                 max_dVdQ_threshold, xAxisLimits);
+    if ~isempty(xL) && ~badL
+        lastIdx = l; lastX = xL; lastY = yL; break;
+    end
+end
+
+% Plot the two cycles side-by-side
+if ~isempty(firstIdx) && ~isempty(lastIdx)
+    figure('Position',[100 100 900 420]); tiledlayout(1,2,'TileSpacing','compact');
+
+    nexttile; hold on; box on; grid on;
+    plot(firstX, firstY, 'LineWidth', 2);
+    xlabel('Capacity Ah'); ylabel('dV/dQ in V/Ah');
+    title(sprintf('First valid cycle (l=%d, equiv=%.0f)', firstIdx, equiv(firstIdx)));
+    xlim(xAxisLimits); ylim(yAxisLimits);
+
+    nexttile; hold on; box on; grid on;
+    plot(lastX, lastY, 'LineWidth', 2);
+    xlabel('Capacity Ah'); ylabel('dV/dQ in V/Ah');
+    title(sprintf('Last valid cycle (l=%d, equiv=%.0f)', lastIdx, equiv(lastIdx)));
+    xlim(xAxisLimits); ylim(yAxisLimits);
+end
+
+%% --------- Helper function: compute one cycle trace ---------------------
+function [xPlot, yPlot, is_outlier] = cycle_trace(cell_struct, l, smoothSettings, max_dVdQ_threshold, xAxisLimits)
+    xPlot = []; yPlot = []; is_outlier = false;
+
+    % Raw
+    V_raw  = cell_struct.qOCV_CHA{1,l}(:);
+    Ah_raw = cell_struct.AhStep_CHA{1,l}(:);
+
+    % basic validity
+    if numel(V_raw) < 10 || numel(Ah_raw) < 10 || Ah_raw(end) == 0
+        return
+    end
+
+    % 1) ensure increasing capacity & unique
+    inc_idx = [true; diff(Ah_raw) > 0];
+    Ah_filt = Ah_raw(inc_idx);
+    V_filt  = V_raw(inc_idx);
+    [Quniq, idxQ] = unique(Ah_filt);
+    Vuniq = V_filt(idxQ);
+
+    % 2) first smoothing
+    winSize = max(3, floor(smoothSettings.initialSmoothWindow * numel(Vuniq)));
+    V_smoothed = smoothdata(Vuniq, 'movmean', winSize);
+
+    % 3) spline smoothing / resample
+    if numel(Quniq) > 3
+        Q_resampled = linspace(min(Quniq), max(Quniq), smoothSettings.numSplinePoints);
+        [V_spline, ~] = spaps(Quniq, V_smoothed, smoothSettings.splineTolerance);
+        V_eval = fnval(V_spline, Q_resampled);
+    else
+        Q_resampled = Quniq;
+        V_eval = V_smoothed;
+    end
+
+    % 4) derivative
+    dQ = diff(Q_resampled);
+    dV = diff(V_eval);
+    dVdQ = dV ./ dQ;
+
+    % 5) final smoothing
+    dVdQ_smoothed = smoothdata(dVdQ, 'movmean', ...
+        max(3, floor(smoothSettings.finalSmoothWindow * numel(dVdQ))));
+
+    % 6) x/y for plotting & axis clip
+    x = (Q_resampled(1:end-1) + Q_resampled(2:end)) / 2;
+    y = dVdQ_smoothed';
+    validIdx = (x >= xAxisLimits(1)) & (x <= xAxisLimits(2));
+    x = x(validIdx); y = y(validIdx);
+
+    % 7) anomaly check in 1–2 Ah range
+    inRange = (x >= 1) & (x <= 2);
+    if any(y(inRange) > max_dVdQ_threshold)
+        is_outlier = true;   % signal to skip
+        return
+    end
+
+    xPlot = x; yPlot = y;
+end
